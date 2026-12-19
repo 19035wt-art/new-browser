@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Simple Web Viewer</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main class="container">
+    <h1>Web Viewer</h1>
+
+    <form id="urlForm" role="search">
+      <input
+        id="urlInput"
+        type="text"
+        placeholder="検索語または https://example.com"
+        aria-label="検索語またはURL"
+        required
+      >
+      <button type="submit" id="goButton">検索</button>
+      <button type="button" id="downloadButton">動画DL</button>
+    </form>
+
+    <div class="navigation">
+      <button id="backButton" type="button" disabled>← 戻る</button>
+      <button id="forwardButton" type="button" disabled>進む →</button>
+    </div>
+
+    <p id="status">URLを入力してね</p>
+
+<iframe
+  id="viewer"
+  title="Webページ表示"
+  sandbox="allow-scripts allow-forms allow-same-origin"
+></iframe>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
