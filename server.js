@@ -2,8 +2,7 @@ require("dotenv").config();
 const express = require("express");
 const dns = require("node:dns").promises;
 const ipaddr = require("ipaddr.js");
-const http = require("node:http");
-const https = require("node:https");
+const { Readable } = require("node:stream");
 const path = require("node:path");
 const cheerio = require("cheerio");
 const { Ytdl, Quality, parseVideoId } = require("@distube/ytdl-core");
@@ -52,7 +51,7 @@ function isPublicIp(address) {
   }
 }
 
-// ホスト名を検査し、接続に使うIPを取得する
+// ホスト名が公開IPアドレスに解決されることを確認する
 async function resolvePublicHost(hostname) {
   const host = hostname.toLowerCase().replace(/\.$/, "");
 
@@ -66,10 +65,18 @@ async function resolvePublicHost(hostname) {
   if (ipaddr.isValid(host)) {
     records = [{ address: host }];
   } else {
-    records = await dns.lookup(host, {
-      all: true,
-      verbatim: true
-    });
+    try {
+      records = await dns.lookup(host, {
+        all: true,
+        verbatim: true
+      });
+    } catch (error) {
+      if (process.env.STACKBLITZ_FETCH !== "1" || !host.includes(".")) {
+        throw error;
+      }
+
+      return [];
+    }
   }
 
   if (
@@ -104,69 +111,82 @@ async function validateUrl(value) {
     throw new Error("このポート番号には対応していません");
   }
 
-  const addresses = await resolvePublicHost(url.hostname);
+  await resolvePublicHost(url.hostname);
 
-  return { url, addresses, address: addresses[0] };
+  return { url };
 }
 
-// 確認済みIPアドレスへ接続する
-function requestOnce(url, address, requestHeaders = {}, maxBytes = MAX_BYTES) {
-  return new Promise((resolve, reject) => {
-    const transport = url.protocol === "https:" ? https : http;
-    const family = ipaddr.parse(address).kind() === "ipv4" ? 4 : 6;
+function createRequestTimeout() {
+  const controller = new AbortController();
+  let timer;
 
-    const options = {
+  const reset = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  };
+
+  reset();
+
+  return {
+    controller,
+    reset,
+    clear: () => clearTimeout(timer)
+  };
+}
+
+async function requestOnce(url, requestHeaders = {}, maxBytes = MAX_BYTES) {
+  const timeout = createRequestTimeout();
+
+  try {
+    const response = await fetch(url, {
       method: "GET",
       headers: {
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language": "ja,en-US;q=0.9,en;q=0.8",
-        "Accept-Encoding": "identity",
         ...requestHeaders
       },
-      lookup: (hostname, lookupOptions, callback) => {
-        if (lookupOptions && lookupOptions.all) {
-          callback(null, [{ address, family }]);
-        } else {
-          callback(null, address, family);
+      redirect: "manual",
+      signal: timeout.controller.signal
+    });
+
+    const chunks = [];
+    let total = 0;
+
+    if (response.body) {
+      const reader = response.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel();
+            throw new Error("ファイルが大きすぎます");
+          }
+
+          chunks.push(Buffer.from(value));
+          timeout.reset();
         }
-      },
-      timeout: TIMEOUT_MS
+      } finally {
+        reader.releaseLock();
+      }
+    }
+
+    return {
+      status: response.status,
+      headers: Object.fromEntries(response.headers.entries()),
+      data: Buffer.concat(chunks)
     };
-
-    const request = transport.request(url, options, response => {
-      const chunks = [];
-      let total = 0;
-
-      response.on("data", chunk => {
-        total += chunk.length;
-
-        if (total > maxBytes) {
-          request.destroy(new Error("ファイルが大きすぎます"));
-          return;
-        }
-
-        chunks.push(chunk);
-      });
-
-      response.on("end", () => {
-        resolve({
-          status: response.statusCode,
-          headers: response.headers,
-          data: Buffer.concat(chunks)
-        });
-      });
-
-      response.on("error", reject);
-    });
-
-    request.on("timeout", () => {
-      request.destroy(new Error("接続がタイムアウトしました"));
-    });
-
-    request.on("error", reject);
-    request.end();
-  });
+  } catch (error) {
+    if (timeout.controller.signal.aborted) {
+      throw new Error("接続がタイムアウトしました");
+    }
+    throw error;
+  } finally {
+    timeout.clear();
+  }
 }
 
 // リダイレクト先も毎回検査する
@@ -184,22 +204,8 @@ async function fetchPublic(value, requestHeaders = {}, maxBytes = MAX_BYTES) {
 
     visited.add(redirectKey.href);
 
-    const { url, addresses } = await validateUrl(current.href);
-    let response;
-    let lastError;
-
-    for (const address of addresses) {
-      try {
-        response = await requestOnce(url, address, requestHeaders, maxBytes);
-        break;
-      } catch (error) {
-        lastError = error;
-      }
-    }
-
-    if (!response) {
-      throw lastError || new Error("接続先から応答がありません");
-    }
+    const { url } = await validateUrl(current.href);
+    const response = await requestOnce(url, requestHeaders, maxBytes);
 
     if (
       [301, 302, 303, 307, 308].includes(response.status) &&
@@ -689,70 +695,85 @@ app.get("/media", async (req, res) => {
 
   try {
     for (let count = 0; count <= MAX_REDIRECTS; count++) {
-      const { url, address } = await validateUrl(current.href);
-      const transport = url.protocol === "https:" ? https : http;
-      const family = ipaddr.parse(address).kind() === "ipv4" ? 4 : 6;
-      const upstream = await new Promise((resolve, reject) => {
+      const { url } = await validateUrl(current.href);
+      const timeout = createRequestTimeout();
+      let upstream;
+
+      try {
         const headers = {
           "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-          "Accept": "*/*",
-          "Accept-Language": "ja,en-US;q=0.9,en;q=0.8",
-          "Accept-Encoding": "identity"
+          "Accept": "*",
+          "Accept-Language": "ja,en-US;q=0.9,en;q=0.8"
         };
         if (req.headers.range) headers.Range = req.headers.range;
 
-        const request = transport.request(url, {
+        upstream = await fetch(url, {
           method: "GET",
           headers,
-          lookup: (hostname, lookupOptions, callback) => {
-            if (lookupOptions && lookupOptions.all) {
-              callback(null, [{ address, family }]);
-            } else {
-              callback(null, address, family);
-            }
-          },
-          timeout: TIMEOUT_MS
-        }, resolve);
+          redirect: "manual",
+          signal: timeout.controller.signal
+        });
+      } catch (error) {
+        timeout.clear();
+        if (timeout.controller.signal.aborted) {
+          throw new Error("接続がタイムアウトしました");
+        }
+        throw error;
+      }
 
-        request.on("timeout", () => request.destroy(new Error("接続がタイムアウトしました")));
-        request.on("error", reject);
-        request.end();
-      });
-
-      if ([301, 302, 303, 307, 308].includes(upstream.statusCode) && upstream.headers.location) {
-        upstream.resume();
-        current = new URL(upstream.headers.location, url);
+      if ([301, 302, 303, 307, 308].includes(upstream.status) && upstream.headers.get("location")) {
+        await upstream.body?.cancel();
+        timeout.clear();
+        current = new URL(upstream.headers.get("location"), url);
         continue;
       }
 
-      if (upstream.statusCode < 200 || upstream.statusCode >= 300) {
-        upstream.resume();
+      if (upstream.status < 200 || upstream.status >= 300) {
+        await upstream.body?.cancel();
+        timeout.clear();
         throw new Error("動画を取得できませんでした");
       }
 
-      const type = String(upstream.headers["content-type"] || "").toLowerCase();
+      const type = String(upstream.headers.get("content-type") || "").toLowerCase();
       if (
         !type.startsWith("video/") &&
         !type.startsWith("audio/") &&
         !type.startsWith("image/") &&
         !type.startsWith("application/octet-stream")
       ) {
-        upstream.resume();
+        await upstream.body?.cancel();
+        timeout.clear();
         throw new Error("メディアファイルではありません");
       }
 
-      res.status(upstream.statusCode || 200);
+      res.status(upstream.status || 200);
       res.setHeader("Content-Type", type.split(";")[0] || "application/octet-stream");
       res.setHeader("Accept-Ranges", "bytes");
       res.setHeader("Cache-Control", "public, max-age=300");
-      if (upstream.headers["content-length"]) {
-        res.setHeader("Content-Length", upstream.headers["content-length"]);
+      if (upstream.headers.get("content-length")) {
+        res.setHeader("Content-Length", upstream.headers.get("content-length"));
       }
-      if (upstream.headers["content-range"]) {
-        res.setHeader("Content-Range", upstream.headers["content-range"]);
+      if (upstream.headers.get("content-range")) {
+        res.setHeader("Content-Range", upstream.headers.get("content-range"));
       }
-      upstream.on("error", error => res.destroy(error));
-      upstream.pipe(res);
+      if (!upstream.body) {
+        timeout.clear();
+        res.end();
+        return;
+      }
+
+      const body = Readable.fromWeb(upstream.body);
+      body.on("data", timeout.reset);
+      body.on("end", timeout.clear);
+      body.on("error", error => {
+        timeout.clear();
+        res.destroy(error);
+      });
+      res.on("close", () => {
+        timeout.clear();
+        timeout.controller.abort();
+      });
+      body.pipe(res);
       return;
     }
 
